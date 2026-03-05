@@ -141,11 +141,6 @@ int readSensors() {
   if (debugSensors) {
     Serial.print("Position: ");
     Serial.println(position);
-    for (int i = 0; i < NUM_SENSORS; i++) {
-      Serial.print(sensorValues[i]);
-      Serial.print(" ");
-    }
-    Serial.println();
   }
   return position;
 }
