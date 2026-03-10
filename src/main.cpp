@@ -1,10 +1,9 @@
-//v2.1 12:27pm 3/3/26
+//v2.7pt 10:37 7/3/26
 
 #include <Arduino.h>
 #include <FastLED.h>
 #include <Preferences.h>
 
-//v2.1
 
 Preferences preferences;
 
@@ -53,8 +52,21 @@ int negturnOffset = 0;
 
 // ================ Sensor Variables ================
 #define NUM_SENSORS 16
+const int ADC_MAX = 8191;
 int sensorValues[NUM_SENSORS];
 int lastPosition = 7500;
+int sensorThreshold = 5600;
+bool invertLine = false;
+bool autoInvert = true;
+bool activeInvertLine = false;
+int autoInvertMaxLineSensors = 6;
+int autoInvertSwitchFrames = 3;
+int autoInvertPendingCount = 0;
+bool autoInvertPendingValue = false;
+int gapHoldMs = 80;
+int gapTurnSpeed = 95;
+unsigned long lastLineSeenMs = 0;
+int lastLineError = 0;
 
 // MUX control pins
 int controlPin[] = { S0, S1, S2, S3 };
@@ -71,8 +83,8 @@ int errorHistory[6] = { 7500, 7500, 7500, 7500, 7500, 7500 };
 int errorIndex = 0;
 
 // ================ Status & State Variables ================
-#define rightLimit 9000
-#define leftLimit 6000
+int rightLimit = 9000;
+int leftLimit = 6000;
 CRGB leds[NUM_LEDS];
 bool debug = true;
 bool debugSensors = true;
@@ -137,6 +149,23 @@ void loadSettings() {
   negturnOffset = preferences.getInt("ngo", 0);
   posturnOffset = preferences.getInt("pso", 0);
   straightTolerance = preferences.getInt("tol", 50);
+  debugSensors = preferences.getBool("ds", true);
+  leftLimit = preferences.getInt("ll", 6000);
+  rightLimit = preferences.getInt("rl", 9000);
+  sensorThreshold = preferences.getInt("thr", 5600);
+  invertLine = preferences.getBool("inv", false);
+  autoInvert = preferences.getBool("ainv", true);
+  autoInvertMaxLineSensors = preferences.getInt("amls", 6);
+  autoInvertSwitchFrames = preferences.getInt("aswf", 3);
+  gapHoldMs = preferences.getInt("ghm", 80);
+  gapTurnSpeed = preferences.getInt("gts", 95);
+  sensorThreshold = constrain(sensorThreshold, 0, ADC_MAX);
+  autoInvertMaxLineSensors = constrain(autoInvertMaxLineSensors, 1, NUM_SENSORS / 2);
+  autoInvertSwitchFrames = constrain(autoInvertSwitchFrames, 1, 20);
+  gapHoldMs = max(0, gapHoldMs);
+  gapTurnSpeed = constrain(gapTurnSpeed, 0, 255);
+  activeInvertLine = invertLine;
+  autoInvertPendingCount = 0;
 
 
 
@@ -157,6 +186,17 @@ void printSettings() {
   Serial.print("Positive turn offset: "); Serial.print(posturnOffset);
   Serial.print(" | Negative turn offset: "); Serial.println(negturnOffset);
   Serial.print("Straight Tolerance: "); Serial.println(straightTolerance);
+  Serial.print("Debug Sensors: "); Serial.println(debugSensors);
+  Serial.print("Left Limit: "); Serial.print(leftLimit);
+  Serial.print(" | Right Limit: "); Serial.println(rightLimit);
+  Serial.print("Sensor Threshold: "); Serial.println(sensorThreshold);
+  Serial.print("Invert Line: "); Serial.println(invertLine);
+  Serial.print("Auto Invert: "); Serial.print(autoInvert);
+  Serial.print(" | Active Invert: "); Serial.println(activeInvertLine);
+  Serial.print("Auto Max Line Sensors: "); Serial.print(autoInvertMaxLineSensors);
+  Serial.print(" | Auto Switch Frames: "); Serial.println(autoInvertSwitchFrames);
+  Serial.print("Gap Hold (ms): "); Serial.print(gapHoldMs);
+  Serial.print(" | Gap Turn Speed: "); Serial.println(gapTurnSpeed);
   Serial.println("------------------------");
 }
 
@@ -216,6 +256,52 @@ void handleSerialCommands() {
         straightTolerance = valStr.toInt();
         preferences.putInt("tol", straightTolerance);
         Serial.print("Saved tolerance: "); Serial.println(straightTolerance);
+      } else if (cmd == "ds") {
+        debugSensors = (valStr.toInt() != 0);
+        preferences.putBool("ds", debugSensors);
+        Serial.print("Saved Debug Sensors: "); Serial.println(debugSensors);
+      } else if (cmd == "ll") {
+        leftLimit = valStr.toInt();
+        preferences.putInt("ll", leftLimit);
+        Serial.print("Saved Left Limit: "); Serial.println(leftLimit);
+      } else if (cmd == "rl") {
+        rightLimit = valStr.toInt();
+        preferences.putInt("rl", rightLimit);
+        Serial.print("Saved Right Limit: "); Serial.println(rightLimit);
+      } else if (cmd == "thr") {
+        sensorThreshold = constrain(valStr.toInt(), 0, ADC_MAX);
+        preferences.putInt("thr", sensorThreshold);
+        Serial.print("Saved Sensor Threshold: "); Serial.println(sensorThreshold);
+      } else if (cmd == "inv") {
+        invertLine = (valStr.toInt() != 0);
+        preferences.putBool("inv", invertLine);
+        activeInvertLine = invertLine;
+        autoInvertPendingCount = 0;
+        Serial.print("Saved Invert Line: "); Serial.println(invertLine);
+      } else if (cmd == "ainv") {
+        autoInvert = (valStr.toInt() != 0);
+        preferences.putBool("ainv", autoInvert);
+        if (!autoInvert) {
+          activeInvertLine = invertLine;
+        }
+        autoInvertPendingCount = 0;
+        Serial.print("Saved Auto Invert: "); Serial.println(autoInvert);
+      } else if (cmd == "amls") {
+        autoInvertMaxLineSensors = constrain(valStr.toInt(), 1, NUM_SENSORS / 2);
+        preferences.putInt("amls", autoInvertMaxLineSensors);
+        Serial.print("Saved Auto Max Line Sensors: "); Serial.println(autoInvertMaxLineSensors);
+      } else if (cmd == "aswf") {
+        autoInvertSwitchFrames = constrain(valStr.toInt(), 1, 20);
+        preferences.putInt("aswf", autoInvertSwitchFrames);
+        Serial.print("Saved Auto Switch Frames: "); Serial.println(autoInvertSwitchFrames);
+      } else if (cmd == "ghm") {
+        gapHoldMs = max(0, (int)valStr.toInt());
+        preferences.putInt("ghm", gapHoldMs);
+        Serial.print("Saved Gap Hold (ms): "); Serial.println(gapHoldMs);
+      } else if (cmd == "gts") {
+        gapTurnSpeed = constrain(valStr.toInt(), 0, 255);
+        preferences.putInt("gts", gapTurnSpeed);
+        Serial.print("Saved Gap Turn Speed: "); Serial.println(gapTurnSpeed);
       } else {
         Serial.println("Error: Unknown command.");
       }
@@ -228,29 +314,81 @@ void handleSerialCommands() {
   }
 }
 
-int readSensors() {
+bool getAutoInvertCandidate(int highCount, bool &candidateInvert) {
+  int lowCount = NUM_SENSORS - highCount;
+  if (highCount == 0 || lowCount == 0) {
+    return false;
+  }
+
+  int minorityCount = min(highCount, lowCount);
+  int majorityCount = max(highCount, lowCount);
+  if (minorityCount > autoInvertMaxLineSensors) {
+    return false;
+  }
+  if ((majorityCount - minorityCount) < 2) {
+    return false;
+  }
+
+  // If low readings are minority, the line is dark and we need inverted polarity.
+  candidateInvert = (lowCount < highCount);
+  return true;
+}
+
+int readSensors(bool &hasLine) {
   int position = 0;
   long weightedSum = 0;
   int total = 0;
   int sensorsOnLine = 0;
+  int highCount = 0;
 
   for (int i = 0; i < NUM_SENSORS; i++) {
     selectMuxChannel(i);
     delayMicroseconds(10);
     int rawValue = analogRead(SENSOR_OUT); 
-    
     rawSensorValues[i] = rawValue; // Store the pure unedited value for debugging
-    int value = rawValue;
+    if (rawValue >= sensorThreshold) {
+      highCount++;
+    }
+  }
 
-    // 13-bit ADC threshold
-    if (value < 5600) {
-      value = 0;
+  if (autoInvert) {
+    bool candidateInvert = activeInvertLine;
+    if (getAutoInvertCandidate(highCount, candidateInvert)) {
+      if (candidateInvert == activeInvertLine) {
+        autoInvertPendingCount = 0;
+      } else {
+        if (candidateInvert != autoInvertPendingValue) {
+          autoInvertPendingValue = candidateInvert;
+          autoInvertPendingCount = 1;
+        } else {
+          autoInvertPendingCount++;
+        }
+
+        if (autoInvertPendingCount >= autoInvertSwitchFrames) {
+          activeInvertLine = candidateInvert;
+          autoInvertPendingCount = 0;
+        }
+      }
     } else {
-      sensorsOnLine = sensorsOnLine + 1;
+      autoInvertPendingCount = 0;
+    }
+  } else {
+    activeInvertLine = invertLine;
+    autoInvertPendingCount = 0;
+  }
+
+  bool polarityInverted = autoInvert ? activeInvertLine : invertLine;
+  for (int i = 0; i < NUM_SENSORS; i++) {
+    int rawValue = rawSensorValues[i];
+    int value = 0;
+    bool lineDetected = polarityInverted ? (rawValue < sensorThreshold) : (rawValue >= sensorThreshold);
+    if (lineDetected) {
+      sensorsOnLine++;
+      value = polarityInverted ? (ADC_MAX - rawValue) : rawValue;
     }
 
     // Invert the index so the physical left side is 0 and the right side is 15000
-int pos = ((NUM_SENSORS - 1 - i) * 15000) / (NUM_SENSORS - 1);
+    int pos = ((NUM_SENSORS - 1 - i) * 15000) / (NUM_SENSORS - 1);
     weightedSum += (long)value * pos;
     total += value;
     sensorValues[i] = value;
@@ -262,6 +400,10 @@ int pos = ((NUM_SENSORS - 1 - i) * 15000) / (NUM_SENSORS - 1);
   } else {
     position = lastPosition;
   }
+  hasLine = (sensorsOnLine > 0);
+  if (hasLine) {
+    lastLineSeenMs = millis();
+  }
 
   // Improved Debug Output
   if (debugSensors) {
@@ -271,9 +413,24 @@ int pos = ((NUM_SENSORS - 1 - i) * 15000) / (NUM_SENSORS - 1);
       Serial.print("\t"); // Tab separator for clean columns
     }
     Serial.print(" | Calculated Pos: ");
-    Serial.println(position);
+    Serial.print(position);
+    Serial.print(" | Sensors On Line: ");
+    Serial.print(sensorsOnLine);
+    Serial.print(" | HighCount: ");
+    Serial.print(highCount);
+    Serial.print(" | AutoInv: ");
+    Serial.print(autoInvert);
+    Serial.print(" | ActiveInvert: ");
+    Serial.println(polarityInverted);
   }
   
+  return position;
+}
+
+int readSensorsTimed(unsigned long &duration, bool &hasLine) {
+  unsigned long startTime = micros();
+  int position = readSensors(hasLine);
+  duration = micros() - startTime;
   return position;
 }
 
@@ -309,19 +466,22 @@ void initSystem() {
     pinMode(controlPin[i], OUTPUT);
   }
 
+
+  analogReadResolution(13);
+  analogSetAttenuation(ADC_11db);
+
   // Setup WS2812B
   FastLED.addLeds<WS2812B, WS2812_PIN, GRB>(leds, NUM_LEDS);
   leds[0] = CRGB::Blue; // Set to Idle Color
   FastLED.show();
 
   stopAll();
+  lastLineSeenMs = millis();
 }
 
 // ================ Main Setup ================
 void setup() {
-  if (debug || debugSensors) {
-    Serial.begin(115200);
-  }
+  Serial.begin(921600);
   initSystem();
   loadSettings();
 }
@@ -338,6 +498,7 @@ void loop() {
       // Update Status LED
       if(isRunning) {
         leds[0] = CRGB::Green;
+        lastLineSeenMs = millis();
       } else {
         leds[0] = CRGB::Blue;
         stopAll();
@@ -351,69 +512,86 @@ void loop() {
 
   // Only run the PID and motors if active
   if (isRunning) {
-    int position = readSensors();
-    int error = 7500 - position;
-    if (abs(error) <= straightTolerance) {
-      error = 0;
-    }
+    unsigned long sensorReadTime;
+    bool hasLine = false;
+    int position = readSensorsTimed(sensorReadTime, hasLine);
+    unsigned long lineGapMs = millis() - lastLineSeenMs;
+    int leftSpeed = 0;
+    int rightSpeed = 0;
+    bool recoveringGap = (!hasLine && lineGapMs > (unsigned long)gapHoldMs);
 
-    // PID Calculations
-    integral = calculateIntegral(error);
-    int derivative = error - lastError;
-    lastError = error;
-
-    int speedDifference = (KP * error) + (KI * integral) + (KD * derivative);
-
-    int leftSpeed = baseSpeed - speedDifference;
-    int rightSpeed = baseSpeed + speedDifference;
-
-    leftSpeed = constrain(leftSpeed, -maxSpeed, maxSpeed);
-    rightSpeed = constrain(rightSpeed, -maxSpeed, maxSpeed);
-
-    // Hard turn logic for sharp corners
-    if (position <= leftLimit) {
-      while (position <= leftLimit && isRunning) {
-        setMotorA(-turnSpeed-negturnOffset);
-        setMotorB(turnSpeed+posturnOffset);
-        position = readSensors();
-        
-        // Safety check to exit loop if button is pressed
-        if (digitalRead(START_PIN) == LOW) {
-          isRunning = false;
-          stopAll();
-          leds[0] = CRGB::Blue;
-          FastLED.show();
-          while(digitalRead(START_PIN) == LOW); 
-        }
+    if (recoveringGap) {
+      int recoveryTurn = constrain(gapTurnSpeed, 0, maxSpeed);
+      bool recoverLeft = (lastLineError >= 0);
+      if (recoverLeft) {
+        leftSpeed = -recoveryTurn - negturnOffset;
+        rightSpeed = recoveryTurn + posturnOffset;
+      } else {
+        leftSpeed = recoveryTurn + posturnOffset;
+        rightSpeed = -recoveryTurn - negturnOffset;
       }
-    } else if (position >= rightLimit) {
-      while (position >= rightLimit && isRunning) {
-        setMotorA(turnSpeed+posturnOffset);
-        setMotorB(-turnSpeed-negturnOffset);
-        position = readSensors();
-        
-        // Safety check to exit loop if button is pressed
-        if (digitalRead(START_PIN) == LOW) {
-          isRunning = false;
-          stopAll();
-          leds[0] = CRGB::Blue;
-          FastLED.show();
-          while(digitalRead(START_PIN) == LOW); 
-        }
-      }
-    } else {
-      // Normal PID forward
+
       setMotorA(leftSpeed);
       setMotorB(rightSpeed);
+    } else {
+      int error = 7500 - position;
+      if (abs(error) <= straightTolerance) {
+        error = 0;
+      }
+      if (hasLine) {
+        lastLineError = error;
+      }
+
+      // PID Calculations
+      integral = calculateIntegral(error);
+      int derivative = error - lastError;
+      lastError = error;
+
+      int speedDifference = (KP * error) + (KI * integral) + (KD * derivative);
+
+      leftSpeed = baseSpeed - speedDifference;
+      rightSpeed = baseSpeed + speedDifference;
+
+      leftSpeed = constrain(leftSpeed, -maxSpeed, maxSpeed);
+      rightSpeed = constrain(rightSpeed, -maxSpeed, maxSpeed);
+
+      // Hard turn logic for sharp corners
+      if (position <= leftLimit) {
+        // Hard turn left - Override PID
+        leftSpeed = -turnSpeed - negturnOffset;
+        rightSpeed = turnSpeed + posturnOffset;
+        setMotorA(leftSpeed);
+        setMotorB(rightSpeed);
+      } else if (position >= rightLimit) {
+        // Hard turn right - Override PID
+        leftSpeed = turnSpeed + posturnOffset;
+        rightSpeed = -turnSpeed - negturnOffset;
+        setMotorA(leftSpeed);
+        setMotorB(rightSpeed);
+      } else {
+        // Normal PID forward
+        setMotorA(leftSpeed);
+        setMotorB(rightSpeed);
+      }
     }
 
     if (debug) {
       Serial.print("Position: ");
       Serial.print(position);
+      Serial.print(" | Has Line: ");
+      Serial.print(hasLine);
+      Serial.print(" | ActiveInvert: ");
+      Serial.print(activeInvertLine);
+      Serial.print(" | Gap (ms): ");
+      Serial.print(lineGapMs);
+      Serial.print(" | Gap Recover: ");
+      Serial.print(recoveringGap);
       Serial.print(" | Left Speed: ");
       Serial.print(leftSpeed);
       Serial.print(" | Right Speed: ");
-      Serial.println(rightSpeed);
+      Serial.print(rightSpeed);
+      Serial.print(" | Sensor Time (us): ");
+      Serial.println(sensorReadTime);
     }
   }
 }
